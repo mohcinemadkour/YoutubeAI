@@ -1,0 +1,9 @@
+streamlit
+yt-dlp
+opencv-python-headless
+Pillow
+numpy
+imageio
+moviepy
+static-ffmpeg
+faster-whisper
