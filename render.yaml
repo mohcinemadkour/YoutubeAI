@@ -2,14 +2,8 @@ services:
   - type: web
     name: youtube-extractor
     runtime: python
-    buildCommand: pip install -r requirements.txt
+    buildCommand: apt-get update -qq && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libgomp1 libsm6 libxext6 && pip install -r requirements.txt
     startCommand: streamlit run app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true --server.enableCORS false --server.enableXsrfProtection false
     envVars:
       - key: PYTHON_VERSION
         value: "3.11.0"
-    packages:
-      - libgl1-mesa-glx
-      - libglib2.0-0
-      - libgomp1
-      - libsm6
-      - libxext6
