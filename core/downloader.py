@@ -21,7 +21,12 @@ def _apply_cookies(opts: dict, cookies_path: str | None) -> dict:
 
 def get_video_info(url: str, cookies_path: str | None = None) -> dict:
     """Fetch video title and duration without downloading."""
-    ydl_opts = _apply_cookies({"quiet": True, "no_warnings": True, "skip_download": True}, cookies_path)
+    ydl_opts = _apply_cookies({
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "format": "best",          # avoid merge-format validation errors
+    }, cookies_path)
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
     return {"title": info.get("title", "video"), "duration": info.get("duration", 0)}
