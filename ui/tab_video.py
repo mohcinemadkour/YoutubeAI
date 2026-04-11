@@ -4,7 +4,7 @@ import os
 import streamlit as st
 import yt_dlp
 
-from core.cache import _get_cache_dir, _get_or_download_video, _url_key
+from core.cache import _get_cache_dir, _get_cookies_path, _get_or_download_video, _url_key
 from core.config import _FFMPEG_DIR
 from core.downloader import sanitize_filename, download_video_resolution
 
@@ -37,7 +37,8 @@ def render(url: str, video_title: str) -> None:
                         )
                         os.makedirs(res_dir, exist_ok=True)
                         video_path = download_video_resolution(
-                            url, res_dir, _RES_OPTIONS[resolution]
+                            url, res_dir, _RES_OPTIONS[resolution],
+                            cookies_path=_get_cookies_path(),
                         )
                         st.session_state[cache_key] = video_path
 

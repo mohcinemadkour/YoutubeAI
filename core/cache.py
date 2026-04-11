@@ -15,6 +15,11 @@ def _get_cache_dir() -> str:
     return st.session_state["_cache_dir"]
 
 
+def _get_cookies_path() -> str | None:
+    """Return the path to the uploaded cookies.txt file, or None if not provided."""
+    return st.session_state.get("cookies_path")
+
+
 def _url_key(url: str) -> str:
     """Short stable identifier derived from the URL, safe for use in directory names."""
     return hashlib.md5(url.encode()).hexdigest()[:10]
@@ -31,7 +36,7 @@ def _get_or_download_video(url: str) -> tuple[str, bool]:
         return cached, True
     vid_dir = os.path.join(_get_cache_dir(), _url_key(url))
     os.makedirs(vid_dir, exist_ok=True)
-    path = download_video(url, vid_dir)
+    path = download_video(url, vid_dir, cookies_path=_get_cookies_path())
     st.session_state[key] = path
     return path, False
 
@@ -47,6 +52,6 @@ def _get_or_download_audio(url: str, fmt: str) -> tuple[str, bool]:
         return cached, True
     aud_dir = os.path.join(_get_cache_dir(), f"{_url_key(url)}_audio")
     os.makedirs(aud_dir, exist_ok=True)
-    path = download_audio(url, aud_dir, fmt=fmt)
+    path = download_audio(url, aud_dir, fmt=fmt, cookies_path=_get_cookies_path())
     st.session_state[key] = path
     return path, False

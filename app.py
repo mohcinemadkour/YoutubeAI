@@ -1,4 +1,7 @@
-﻿import streamlit as st
+﻿import os
+import tempfile
+
+import streamlit as st
 
 from core.downloader import get_video_info
 import ui.tab_audio as _tab_audio
@@ -18,6 +21,35 @@ st.set_page_config(
 st.title("🎬 YouTube Extractor")
 st.markdown("Extract **audio** and **slides** from any YouTube video.")
 
+# Sidebar — YouTube cookies
+with st.sidebar:
+    st.header("🍪 YouTube Cookies")
+    st.caption(
+        "YouTube may block requests without authentication. "
+        "Upload a `cookies.txt` file exported from your browser to bypass bot detection."
+    )
+    cookies_file = st.file_uploader(
+        "cookies.txt (Netscape format)",
+        type=["txt"],
+        help="Export with a browser extension such as 'Get cookies.txt LOCALLY' (Chrome/Firefox).",
+    )
+    if cookies_file is not None:
+        # Save to a temp file that persists for the session
+        if "cookies_path" not in st.session_state or not os.path.exists(
+            st.session_state.get("cookies_path", "")
+        ):
+            tmp = tempfile.NamedTemporaryFile(
+                delete=False, suffix="_cookies.txt", prefix="yt_polish_"
+            )
+            tmp.write(cookies_file.getvalue())
+            tmp.flush()
+            tmp.close()
+            st.session_state["cookies_path"] = tmp.name
+        st.success("Cookies loaded")
+    else:
+        st.session_state.pop("cookies_path", None)
+        st.info("No cookies uploaded — may fail on age-restricted or bot-protected videos.")
+
 # URL input & video info
 url = st.text_input("🔗 YouTube URL", placeholder="https://www.youtube.com/watch?v=...")
 
@@ -25,7 +57,7 @@ video_title = ""
 if url:
     with st.spinner("Fetching video info..."):
         try:
-            info = get_video_info(url)
+            info = get_video_info(url, cookies_path=st.session_state.get("cookies_path"))
             video_title = info["title"]
             duration_min = info["duration"] // 60
             duration_sec = info["duration"] % 60
