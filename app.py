@@ -6,6 +6,7 @@ import os
 import tempfile
 import zipfile
 import hashlib
+import base64
 from pathlib import Path
 from PIL import Image
 import io
@@ -15,6 +16,11 @@ from faster_whisper import WhisperModel
 from pptx import Presentation
 from pptx.util import Inches, Pt
 from pptx.dml.color import RGBColor
+try:
+    import anthropic as _anthropic_mod
+    _ANTHROPIC_AVAILABLE = True
+except ImportError:
+    _ANTHROPIC_AVAILABLE = False
 
 # ── FFmpeg setup ───────────────────────────────────────────────────────────────
 # static_ffmpeg ships proper ffmpeg + ffprobe binaries; add_paths() puts them on PATH.
@@ -220,6 +226,103 @@ def _get_or_download_audio(url: str, fmt: str) -> tuple[str, bool]:
     return path, False
 
 
+# ── Claude vision helpers ──────────────────────────────────────────────────────
+
+def _img_to_b64(image_path: str, max_px: int = 1024) -> str:
+    """Resize image to max_px on longest side and return base64 JPEG string."""
+    img = Image.open(image_path).convert("RGB")
+    img.thumbnail((max_px, max_px), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return base64.standard_b64encode(buf.getvalue()).decode()
+
+
+def claude_classify_slide(client, image_path: str) -> str:
+    """
+    Ask Claude to classify a slide image.
+    Returns one of: 'content_slide' | 'face_shot' | 'logo_screen' | 'transition'
+    """
+    b64 = _img_to_b64(image_path)
+    msg = client.messages.create(
+        model="claude-3-5-sonnet-20241022",
+        max_tokens=15,
+        messages=[{
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/jpeg", "data": b64},
+                },
+                {
+                    "type": "text",
+                    "text": (
+                        "Classify this image as exactly one of these four categories:\n"
+                        "- content_slide : a presentation slide with text, diagrams, code, or charts\n"
+                        "- face_shot     : a camera view of a person speaking (webcam / presenter)\n"
+                        "- logo_screen   : a logo, title card, intro/outro, or near-blank frame\n"
+                        "- transition    : a blurry or mid-transition frame\n\n"
+                        "Reply with ONLY the category name, nothing else."
+                    ),
+                },
+            ],
+        }],
+    )
+    result = msg.content[0].text.strip().lower()
+    for label in ("content_slide", "face_shot", "logo_screen", "transition"):
+        if label in result:
+            return label
+    return "content_slide"  # default: keep the slide
+
+
+def claude_speaker_notes(client, image_path: str, spoken_text: str, slide_num: int) -> str:
+    """
+    Given a slide image and the spoken transcript during that slide,
+    ask Claude to produce rich, illustrated speaker notes.
+    """
+    b64 = _img_to_b64(image_path)
+    prompt = (
+        f"You are preparing detailed speaker notes for slide {slide_num} of a presentation.\n\n"
+        f"What the speaker said during this slide:\n\"\"\"\n{spoken_text}\n\"\"\"\n\n"
+        "Looking at the slide image and the spoken words, write comprehensive speaker notes that:\n"
+        "1. Summarise the key point(s) of this slide in one sentence\n"
+        "2. Expand each bullet/concept visible on the slide with 1-2 sentences of explanation\n"
+        "3. Capture any important examples, numbers, or anecdotes the speaker mentioned\n"
+        "4. Add a 'Transition:' line suggesting how to move to the next slide\n\n"
+        "Use plain text with clear section labels. Be detailed and illustrative."
+    )
+    msg = client.messages.create(
+        model="claude-3-5-sonnet-20241022",
+        max_tokens=700,
+        messages=[{
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/jpeg", "data": b64},
+                },
+                {"type": "text", "text": prompt},
+            ],
+        }],
+    )
+    return msg.content[0].text.strip()
+
+
+def get_transcript_segments_with_timestamps(audio_path: str, model_size: str = "base") -> list[dict]:
+    """
+    Transcribe audio and return a list of dicts:
+      {"start": float, "end": float, "text": str}
+    """
+    model = _load_whisper(model_size)
+    segments, _ = model.transcribe(audio_path, beam_size=5, vad_filter=True)
+    return [{"start": s.start, "end": s.end, "text": s.text.strip()} for s in segments]
+
+
+def get_spoken_text_for_slide(segments: list[dict], slide_start: float, slide_end: float) -> str:
+    """Collect all transcript text spoken between slide_start and slide_end seconds."""
+    texts = [s["text"] for s in segments if s["end"] > slide_start and s["start"] < slide_end]
+    return " ".join(texts).strip() or "(no speech detected for this slide)"
+
+
 # ── Slide cleaning ─────────────────────────────────────────────────────────────
 
 def _phash(img_bgr: np.ndarray, size: int = 16) -> np.ndarray:
@@ -329,6 +432,117 @@ def clean_slides(
 
 
 # ── PPTX generation ───────────────────────────────────────────────────────────
+
+def extract_slides_with_timestamps(
+    video_path: str,
+    output_dir: str,
+    threshold: int = 30,
+    min_gap_seconds: float = 2.0,
+    sample_fps: float = 1.0,
+) -> list[dict]:
+    """
+    Like extract_slides() but returns list of dicts:
+      {"path": str, "timestamp": float, "notes": str}
+    timestamp is seconds into the video when the slide appeared.
+    """
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError("Could not open video file.")
+
+    video_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    frame_step = max(1, int(video_fps / sample_fps))
+    min_gap_frames = int(min_gap_seconds * video_fps)
+
+    results: list[dict] = []
+    prev_gray = None
+    last_saved_frame = -min_gap_frames
+    frame_idx = 0
+
+    progress = st.progress(0, text="Analysing video frames…")
+
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        if frame_idx % frame_step == 0:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+            if prev_gray is not None:
+                diff = np.mean(np.abs(gray.astype(int) - prev_gray.astype(int)))
+                if diff >= threshold and (frame_idx - last_saved_frame) >= min_gap_frames:
+                    slide_num = len(results) + 1
+                    out_path = os.path.join(output_dir, f"slide_{slide_num:04d}.jpg")
+                    cv2.imwrite(out_path, frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
+                    results.append({"path": out_path, "timestamp": frame_idx / video_fps, "notes": ""})
+                    last_saved_frame = frame_idx
+            else:
+                out_path = os.path.join(output_dir, "slide_0001.jpg")
+                cv2.imwrite(out_path, frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
+                results.append({"path": out_path, "timestamp": 0.0, "notes": ""})
+                last_saved_frame = frame_idx
+
+            prev_gray = gray
+
+        frame_idx += 1
+        if total_frames > 0 and frame_idx % (frame_step * 10) == 0:
+            progress.progress(min(frame_idx / total_frames, 1.0), text="Analysing video frames…")
+
+    cap.release()
+    progress.empty()
+    return sorted(results, key=lambda x: x["path"])
+
+
+def create_pptx_with_notes(slide_items: list[dict]) -> bytes:
+    """
+    Build a clean 16:9 PPTX. Each slide gets a full-bleed image and speaker
+    notes embedded in the PowerPoint notes pane.
+    slide_items: list of {"path": str, "notes": str} in presentation order.
+    """
+    SLIDE_W = Inches(13.333)
+    SLIDE_H = Inches(7.5)
+
+    prs = Presentation()
+    prs.slide_width = SLIDE_W
+    prs.slide_height = SLIDE_H
+    blank_layout = prs.slide_layouts[6]
+
+    for i, item in enumerate(slide_items):
+        img_pil = Image.open(item["path"]).convert("RGB")
+        img_pil = img_pil.resize((1920, 1080), Image.LANCZOS)
+        buf = io.BytesIO()
+        img_pil.save(buf, format="JPEG", quality=95)
+        buf.seek(0)
+
+        slide = prs.slides.add_slide(blank_layout)
+
+        bg = slide.background.fill
+        bg.solid()
+        bg.fore_color.rgb = RGBColor(255, 255, 255)
+
+        slide.shapes.add_picture(buf, left=0, top=0, width=SLIDE_W, height=SLIDE_H)
+
+        # Slide number — small, bottom-right, grey
+        txBox = slide.shapes.add_textbox(
+            Inches(12.6), Inches(7.15), Inches(0.6), Inches(0.25)
+        )
+        tf = txBox.text_frame
+        tf.text = str(i + 1)
+        run = tf.paragraphs[0].runs[0]
+        run.font.size = Pt(9)
+        run.font.color.rgb = RGBColor(160, 160, 160)
+
+        # Speaker notes embedded in the notes pane
+        notes_text = item.get("notes", "")
+        if notes_text:
+            slide.notes_slide.notes_text_frame.text = notes_text
+
+    out = io.BytesIO()
+    prs.save(out)
+    out.seek(0)
+    return out.read()
+
 
 def create_pptx(slide_paths: list[str], title: str = "") -> bytes:
     """
@@ -717,11 +931,46 @@ with tab_transcript:
 with tab_pptx:
     st.subheader("Generate Clean PowerPoint")
     st.caption(
-        "Extracts slides from the video, removes duplicates, camera shots, and watermarks, "
-        "then packages everything into a clean 16:9 `.pptx` file."
+        "Extracts slides, uses **Claude AI** to intelligently filter frames and write "
+        "detailed speaker notes — or falls back to heuristic filtering without an API key."
     )
 
-    # ── Controls ──────────────────────────────────────────────────────────────
+    # ── Claude AI settings ────────────────────────────────────────────────────
+    with st.expander("🤖 Claude AI (recommended — smart filtering + speaker notes)", expanded=True):
+        if not _ANTHROPIC_AVAILABLE:
+            st.warning(
+                "`anthropic` package not installed. Run: `pip install anthropic`",
+                icon="⚠️",
+            )
+        claude_key = st.text_input(
+            "Anthropic API key",
+            type="password",
+            placeholder="sk-ant-api03-…",
+            help="Your key is used only in this browser session and is never stored.",
+            key="pptx_claude_key",
+        )
+        use_claude = st.checkbox(
+            "Enable Claude AI slide filtering + speaker notes",
+            value=bool(claude_key) and _ANTHROPIC_AVAILABLE,
+            disabled=not _ANTHROPIC_AVAILABLE,
+            key="pptx_use_claude",
+        )
+        whisper_model_pptx = st.selectbox(
+            "Whisper model for speaker notes",
+            ["tiny", "base", "small", "medium"],
+            index=1,
+            key="pptx_whisper",
+            help="Used to transcribe what the speaker said during each slide (requires Claude AI enabled).",
+            disabled=not use_claude,
+        )
+        if use_claude:
+            st.caption(
+                "Claude will **classify** each slide (content / face shot / logo / transition) "
+                "and **write detailed notes** describing what the speaker said — embedded in the "
+                "PowerPoint Notes pane."
+            )
+
+    # ── Extraction settings ────────────────────────────────────────────────────
     with st.expander("⚙️ Extraction settings", expanded=False):
         col1, col2 = st.columns(2)
         with col1:
@@ -737,7 +986,8 @@ with tab_pptx:
                 help="Minimum seconds between two consecutive slides.",
             )
 
-    with st.expander("🧹 Cleaning settings", expanded=True):
+    # ── Heuristic cleaning (fallback when Claude is OFF) ──────────────────────
+    with st.expander("🧹 Heuristic cleaning (used when Claude AI is OFF)", expanded=False):
         col_a, col_b, col_c = st.columns(3)
         with col_a:
             dup_thresh = st.slider(
@@ -759,7 +1009,8 @@ with tab_pptx:
             )
 
     if st.button("🚀 Extract, Clean & Generate PPTX", disabled=not url, key="btn_pptx"):
-        # 1. Get video (cached or fresh download)
+
+        # ── 1. Get video ───────────────────────────────────────────────────────
         try:
             with st.spinner("Preparing video…"):
                 video_path, vid_cached = _get_or_download_video(url)
@@ -770,15 +1021,15 @@ with tab_pptx:
         if vid_cached:
             st.info("✅ Reusing cached video from this session")
 
-        # 2. Extract raw slides (cached or fresh extraction)
-        slides_key = f"slides_{url}_{pptx_threshold}_{pptx_min_gap}"
+        # ── 2. Extract slides with timestamps ─────────────────────────────────
+        slides_key = f"slides_ts_{url}_{pptx_threshold}_{pptx_min_gap}"
         cached_raw = st.session_state.get(slides_key)
         slides_from_cache = bool(
-            cached_raw and all(os.path.exists(p) for p in cached_raw)
+            cached_raw and all(os.path.exists(s["path"]) for s in cached_raw)
         )
 
         if slides_from_cache:
-            raw_paths = cached_raw
+            raw_items = cached_raw
             st.info("✅ Reusing cached slide extraction (same settings)")
         else:
             slides_dir = os.path.join(
@@ -788,7 +1039,7 @@ with tab_pptx:
             os.makedirs(slides_dir, exist_ok=True)
             with st.spinner("Extracting slides…"):
                 try:
-                    raw_paths = extract_slides(
+                    raw_items = extract_slides_with_timestamps(
                         video_path, slides_dir,
                         threshold=pptx_threshold,
                         min_gap_seconds=float(pptx_min_gap),
@@ -796,48 +1047,140 @@ with tab_pptx:
                 except Exception as e:
                     st.error(f"Slide extraction failed: {e}")
                     st.stop()
-            st.session_state[slides_key] = raw_paths
+            st.session_state[slides_key] = raw_items
 
-        if not raw_paths:
+        if not raw_items:
             st.warning("No slides detected. Try lowering the scene-change sensitivity.")
             st.stop()
 
-        st.info(f"Extracted **{len(raw_paths)}** raw slides — cleaning…")
+        st.info(f"Extracted **{len(raw_items)}** raw slides — filtering…")
 
-        # 3. Clean slides
-        with st.spinner("Cleaning slides (removing duplicates, faces, logos)…"):
+        # ── 3a. Claude-based filtering ─────────────────────────────────────────
+        if use_claude and claude_key and _ANTHROPIC_AVAILABLE:
+            try:
+                client = _anthropic_mod.Anthropic(api_key=claude_key)
+            except Exception as e:
+                st.error(f"Could not initialise Anthropic client: {e}")
+                st.stop()
+
+            kept_items: list[dict] = []
+            removed_counts = {"face_shot": 0, "logo_screen": 0, "transition": 0, "duplicate": 0}
+            hashes: list[np.ndarray] = []
+
+            cls_progress = st.progress(0, text="Claude is classifying slides…")
+            for idx, item in enumerate(raw_items):
+                cls_progress.progress(
+                    (idx + 1) / len(raw_items),
+                    text=f"Classifying slide {idx + 1} / {len(raw_items)}…",
+                )
+                img = cv2.imread(item["path"])
+                if img is None:
+                    continue
+
+                # Fast pHash dedup first — no API call needed
+                ph = _phash(img)
+                if any(_hamming(ph, h) <= dup_thresh for h in hashes):
+                    removed_counts["duplicate"] += 1
+                    continue
+                hashes.append(ph)
+
+                try:
+                    label = claude_classify_slide(client, item["path"])
+                except Exception:
+                    label = "content_slide"  # on API error keep the slide
+
+                if label == "content_slide":
+                    kept_items.append(item)
+                else:
+                    removed_counts[label] += 1
+
+            cls_progress.empty()
+
+            col_r1, col_r2, col_r3, col_r4, col_r5 = st.columns(5)
+            col_r1.metric("Raw slides", len(raw_items))
+            col_r2.metric("Duplicates", removed_counts["duplicate"])
+            col_r3.metric("Face shots", removed_counts["face_shot"])
+            col_r4.metric("Logo screens", removed_counts["logo_screen"])
+            col_r5.metric("Transitions", removed_counts["transition"])
+
+        # ── 3b. Heuristic fallback ────────────────────────────────────────────
+        else:
+            raw_paths = [s["path"] for s in raw_items]
             clean_paths, report = clean_slides(
                 raw_paths,
                 dup_threshold=dup_thresh,
                 remove_faces=remove_faces,
                 remove_logos=remove_logos,
             )
+            path_to_item = {s["path"]: s for s in raw_items}
+            kept_items = [path_to_item[p] for p in clean_paths if p in path_to_item]
 
-        # Cleaning report
-        col_r1, col_r2, col_r3, col_r4 = st.columns(4)
-        col_r1.metric("Raw slides",        len(raw_paths))
-        col_r2.metric("Duplicates removed", report["duplicates"])
-        col_r3.metric("Face shots removed", report["faces"])
-        col_r4.metric("Logo frames removed",report["logos"])
+            col_r1, col_r2, col_r3, col_r4 = st.columns(4)
+            col_r1.metric("Raw slides", len(raw_items))
+            col_r2.metric("Duplicates removed", report["duplicates"])
+            col_r3.metric("Face shots removed", report["faces"])
+            col_r4.metric("Logo frames removed", report["logos"])
 
-        if not clean_paths:
+        if not kept_items:
             st.warning("All slides were filtered out. Try relaxing the cleaning settings.")
             st.stop()
 
-        st.success(f"✅ **{len(clean_paths)}** clean slides ready!")
+        st.success(f"✅ **{len(kept_items)}** clean slides kept (in original presentation order)")
 
-        # 4. Gallery preview
+        # ── 4. Speaker notes via Claude ────────────────────────────────────────
+        if use_claude and claude_key and _ANTHROPIC_AVAILABLE:
+            with st.spinner("Transcribing audio for speaker notes…"):
+                try:
+                    audio_path, _ = _get_or_download_audio(url, "mp3")
+                    transcript_segs = get_transcript_segments_with_timestamps(
+                        audio_path, model_size=whisper_model_pptx
+                    )
+                except Exception as e:
+                    st.warning(f"Transcription failed — slides will have no notes. ({e})")
+                    transcript_segs = []
+
+            # Determine video end time from last raw item timestamp
+            video_end = raw_items[-1]["timestamp"] + 120.0
+
+            notes_progress = st.progress(0, text="Claude is writing speaker notes…")
+            for idx, item in enumerate(kept_items):
+                notes_progress.progress(
+                    (idx + 1) / len(kept_items),
+                    text=f"Writing notes for slide {idx + 1} / {len(kept_items)}…",
+                )
+                slide_start = item["timestamp"]
+                # Find this item's position in raw_items to get the next slide's timestamp
+                raw_positions = [i for i, r in enumerate(raw_items) if r["path"] == item["path"]]
+                next_pos = (raw_positions[0] + 1) if raw_positions else len(raw_items)
+                slide_end = (
+                    raw_items[next_pos]["timestamp"]
+                    if next_pos < len(raw_items)
+                    else video_end
+                )
+                spoken = get_spoken_text_for_slide(transcript_segs, slide_start, slide_end)
+                try:
+                    item["notes"] = claude_speaker_notes(client, item["path"], spoken, idx + 1)
+                except Exception as e:
+                    item["notes"] = f"(Note generation failed: {e})\n\nSpoken text:\n{spoken}"
+
+            notes_progress.empty()
+            st.success("📝 Speaker notes generated for all slides!")
+
+        # ── 5. Gallery preview ─────────────────────────────────────────────────
         cols_per_row = 4
-        rows = [clean_paths[i: i + cols_per_row] for i in range(0, len(clean_paths), cols_per_row)]
+        rows = [kept_items[i: i + cols_per_row] for i in range(0, len(kept_items), cols_per_row)]
         for row in rows:
             cols = st.columns(len(row))
-            for col, path in zip(cols, row):
+            for col, item in zip(cols, row):
                 with col:
-                    st.image(Image.open(path), use_container_width=True)
+                    st.image(Image.open(item["path"]), use_container_width=True)
+                    if item.get("notes"):
+                        with st.expander("📝 Notes"):
+                            st.write(item["notes"])
 
-        # 5. Generate PPTX
+        # ── 6. Build and download PPTX ─────────────────────────────────────────
         with st.spinner("Building PowerPoint…"):
-            pptx_bytes = create_pptx(clean_paths, title=video_title)
+            pptx_bytes = create_pptx_with_notes(kept_items)
 
         safe_title = sanitize_filename(video_title) or "presentation"
         st.download_button(
@@ -846,3 +1189,4 @@ with tab_pptx:
             file_name=f"{safe_title}.pptx",
             mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
         )
+
