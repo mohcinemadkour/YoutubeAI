@@ -927,6 +927,90 @@ with tab_transcript:
                 mime="text/plain",
             )
 
+        # ── Claude.ai slides + article prompt ─────────────────────────────────
+        st.divider()
+        st.subheader("🤖 Generate Slides & Article with Claude.ai")
+        st.caption(
+            "Use this ready-made prompt with **claude.ai** (no API key needed). "
+            "Attach the slides ZIP from the **🖼️ Slide Extraction** tab, then paste the prompt below."
+        )
+
+        # Build the prompt embedding the full transcript
+        claude_prompt = f"""I'm attaching a ZIP file containing slide images extracted from a video presentation titled "{video_title}".
+
+Please do the following steps in order:
+
+---
+
+**STEP 1 — Clean the slides**
+- Remove duplicate or near-identical slides (slides showing the same content)
+- Remove slides that show only a person/speaker (camera / webcam shots)
+- Remove intro screens, outro screens, and logo-only frames
+- Keep only clean content slides, in the original presentation order
+
+---
+
+**STEP 2 — Match transcript to slides**
+Use the transcript below to:
+- Determine the correct order of the slides
+- Assign the spoken text that corresponds to each slide as its speaker notes
+- Place the relevant portion of the transcript in the notes section of each slide
+
+---
+
+**STEP 3 — Generate a PowerPoint outline**
+For each kept slide, provide:
+- Slide number
+- A short title (5 words max)
+- Key bullet points visible on the slide
+- Speaker notes: what the presenter was saying during this slide (from the transcript below)
+
+---
+
+**STEP 4 — Generate an article**
+Using the cleaned slides and the full transcript, write a long-form article (Medium / blog style) that:
+- Has a compelling title and introduction
+- Uses the slide content as section headings and structure
+- Includes relevant data, charts descriptions, tables, and examples from the transcript
+- Embeds slide images as figures with captions (reference them as slide_XXXX.jpg)
+- Has a conclusion section
+- Is formatted in Markdown, ready for publication
+
+---
+
+**FULL TRANSCRIPT:**
+
+{plain_text}"""
+
+        st.text_area(
+            "📋 Prompt to paste into claude.ai",
+            value=claude_prompt,
+            height=400,
+            help="Copy this entire prompt, go to claude.ai, attach your slides ZIP, and paste.",
+            label_visibility="visible",
+        )
+
+        col_copy1, col_copy2 = st.columns(2)
+        with col_copy1:
+            st.download_button(
+                label="💾 Download prompt as .txt",
+                data=claude_prompt.encode("utf-8"),
+                file_name=f"{safe_title}_claude_prompt.txt",
+                mime="text/plain",
+                help="Save the prompt to a file so you can paste it into claude.ai",
+            )
+        with col_copy2:
+            st.link_button("🌐 Open claude.ai", "https://claude.ai")
+
+        st.info(
+            "**How to use:**\n"
+            "1. Go to the **🖼️ Slide Extraction** tab and download the slides ZIP\n"
+            "2. Open [claude.ai](https://claude.ai) and start a new conversation\n"
+            "3. Attach the slides ZIP file\n"
+            "4. Copy the prompt above and paste it into the chat\n"
+            "5. Claude will clean the slides, write speaker notes, and generate the article"
+        )
+
 # ── Generate PPTX tab ──────────────────────────────────────────────────────────
 with tab_pptx:
     st.subheader("Generate Clean PowerPoint")
