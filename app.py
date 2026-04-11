@@ -22,33 +22,41 @@ st.title("🎬 YouTube Extractor")
 st.markdown("Extract **audio** and **slides** from any YouTube video.")
 
 # Sidebar — YouTube cookies
+from core.config import _ENV_COOKIES_PATH
+
 with st.sidebar:
     st.header("🍪 YouTube Cookies")
-    st.caption(
-        "YouTube may block requests without authentication. "
-        "Upload a `cookies.txt` file exported from your browser to bypass bot detection."
-    )
-    cookies_file = st.file_uploader(
-        "cookies.txt (Netscape format)",
-        type=["txt"],
-        help="Export with a browser extension such as 'Get cookies.txt LOCALLY' (Chrome/Firefox).",
-    )
-    if cookies_file is not None:
-        # Save to a temp file that persists for the session
-        if "cookies_path" not in st.session_state or not os.path.exists(
-            st.session_state.get("cookies_path", "")
-        ):
-            tmp = tempfile.NamedTemporaryFile(
-                delete=False, suffix="_cookies.txt", prefix="yt_polish_"
-            )
-            tmp.write(cookies_file.getvalue())
-            tmp.flush()
-            tmp.close()
-            st.session_state["cookies_path"] = tmp.name
-        st.success("Cookies loaded")
+
+    # If cookies were set via environment variable, use them automatically
+    if _ENV_COOKIES_PATH and os.path.exists(_ENV_COOKIES_PATH):
+        st.session_state["cookies_path"] = _ENV_COOKIES_PATH
+        st.success("Cookies loaded from server environment")
+        st.caption("Set via `YOUTUBE_COOKIES` env var on Render.")
     else:
-        st.session_state.pop("cookies_path", None)
-        st.info("No cookies uploaded — may fail on age-restricted or bot-protected videos.")
+        st.caption(
+            "YouTube may block requests without authentication. "
+            "Upload a `cookies.txt` file exported from your browser to bypass bot detection."
+        )
+        cookies_file = st.file_uploader(
+            "cookies.txt (Netscape format)",
+            type=["txt"],
+            help="Export with a browser extension such as 'Get cookies.txt LOCALLY' (Chrome/Firefox).",
+        )
+        if cookies_file is not None:
+            if "cookies_path" not in st.session_state or not os.path.exists(
+                st.session_state.get("cookies_path", "")
+            ):
+                tmp = tempfile.NamedTemporaryFile(
+                    delete=False, suffix="_cookies.txt", prefix="yt_polish_"
+                )
+                tmp.write(cookies_file.getvalue())
+                tmp.flush()
+                tmp.close()
+                st.session_state["cookies_path"] = tmp.name
+            st.success(f"Cookies loaded ({cookies_file.size} bytes)")
+        else:
+            st.session_state.pop("cookies_path", None)
+            st.info("No cookies uploaded — may fail on bot-protected videos.")
 
 # URL input & video info
 url = st.text_input("🔗 YouTube URL", placeholder="https://www.youtube.com/watch?v=...")
